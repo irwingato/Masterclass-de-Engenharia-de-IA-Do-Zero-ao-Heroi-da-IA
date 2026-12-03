@@ -1,5 +1,11 @@
 from datasets import load_dataset
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, TrainingArguments, Trainer
+from transformers import (
+    AutoTokenizer,
+    AutoModelForSeq2SeqLM,
+    Seq2SeqTrainingArguments,
+    Seq2SeqTrainer,
+    DataCollatorForSeq2Seq
+)
 
 # =============================================================================
 # 1. CARREGAMENTO DO DATASET
@@ -40,10 +46,8 @@ def tokenize_function(examples):
     # a complexidade da atenção do Transformer, que é O(n²) no tamanho da sequência n.
     model_inputs = tokenizer(inputs, max_length=512, truncation=True)
     
-    # Tokeniza os alvos (resumos/highlights) usando o tokenizer como target tokenizer.
-    # O contexto as_target_tokenizer garante que os tokens especiais de target sejam usados corretamente.
-    with tokenizer.as_target_tokenizer():
-        labels = tokenizer(examples["highlights"], max_length=150, truncation=True)
+    # Tokeniza os alvos (resumos/highlights) usando o parâmetro text_target (substituto do antigo as_target_tokenizer).
+    labels = tokenizer(text_target=examples["highlights"], max_length=150, truncation=True)
     
     # Atribui os IDs dos tokens dos rótulos ao campo "labels".
     # Estes são os valores alvo (ground truth) usados para calcular a perda (loss) durante o treino.
@@ -52,7 +56,12 @@ def tokenize_function(examples):
 
 # Aplica a função de tokenização a todo o dataset em lotes (batched).
 # O método map transforma cada exemplo bruto em uma representação numérica (IDs de tokens).
-tokenized_datasets = dataset.map(tokenize_function, batched=True)
+# remove_columns descarta as colunas originais de texto bruto ("article", "highlights", "id") para não atrapalhar os lotes.
+tokenized_datasets = dataset.map(
+    tokenize_function,
+    batched=True,
+    remove_columns=dataset["train"].column_names
+)
 
 # =============================================================================
 # 3. MODELO
@@ -69,14 +78,18 @@ tokenized_datasets = dataset.map(tokenize_function, batched=True)
 # A complexidade da atenção é O(n²·d) no tempo e O(n²) na memória, motivo do truncamento a 512 tokens.
 model = AutoModelForSeq2SeqLM.from_pretrained("t5-small")
 
+# DataCollator faz o preenchimento dinâmico (padding) de cada lote para o tamanho da maior sequência
+# daquele lote e preenche os tokens de padding dos labels com -100 para serem ignorados no cálculo da loss.
+data_collator = DataCollatorForSeq2Seq(tokenizer=tokenizer, model=model)
+
 # =============================================================================
 # 4. HIPERPARÂMETROS DE TREINAMENTO
 # =============================================================================
 
-# Configura os hiperparâmetros de treinamento.
-training_args = TrainingArguments(
+# Configura os hiperparâmetros de treinamento específicos para modelos Seq2Seq.
+training_args = Seq2SeqTrainingArguments(
     output_dir="./results",           # Pasta para salvar checkpoints (pesos do modelo) e logs.
-    evaluation_strategy="epoch",      # Avalia o modelo no conjunto de validação ao final de cada época.
+    eval_strategy="epoch",            # Avalia o modelo no conjunto de validação ao final de cada época.
     learning_rate=2e-5,               # Taxa de aprendizado (η) do otimizador (geralmente AdamW).
     # Matemática: AdamW atualiza os pesos θ por θ <- θ - η * m̂ / (√v̂ + ε) - η * λ * θ,
     # onde m̂ e v̂ são momentos de primeira e segunda ordem dos gradientes, e λ é o weight decay.
@@ -94,15 +107,16 @@ training_args = TrainingArguments(
 # 5. TRAINER (LOOP DE TREINAMENTO)
 # =============================================================================
 
-# Instancia o Trainer, que gerencia o loop de treinamento (forward, backward, passo do otimizador, avaliação).
+# Instancia o Seq2SeqTrainer, que gerencia o loop de treinamento (forward, backward, passo do otimizador, avaliação).
 # Ciência da computação: o loop de treinamento itera sobre lotes, faz a propagação da frente (forward pass),
 # calcula a perda, propaga o erro de volta (backpropagation) e atualiza os pesos.
-trainer = Trainer(
+trainer = Seq2SeqTrainer(
     model=model,
     args=training_args,
     train_dataset=tokenized_datasets["train"],
     eval_dataset=tokenized_datasets["validation"],
-    tokenizer=tokenizer
+    processing_class=tokenizer,
+    data_collator=data_collator
 )
 
 # Executa o treinamento.
@@ -117,9 +131,9 @@ trainer.train()
 # Texto de exemplo para gerar um resumo.
 sample_text = "The Transformer model has revolutionized NLP by enabling parallel processing of sequences."
 
-# Tokeniza o texto de exemplo com prefixo "summarize: " e retorna tensores PyTorch ("pt").
-# return_tensors="pt" converte a saída em tensores do PyTorch prontos para o modelo.
-inputs = tokenizer("summarize: "+ sample_text, return_tensors="pt", max_length=512, truncation=True)
+# Tokeniza o texto de exemplo com prefixo "summarize: ", retorna tensores PyTorch ("pt")
+# e envia os tensores para o mesmo dispositivo onde o modelo está alocado (CPU ou GPU).
+inputs = tokenizer("summarize: " + sample_text, return_tensors="pt", max_length=512, truncation=True).to(model.device)
 
 # Gera o resumo usando busca em feixe (beam search).
 # num_beams=4: mantém as 4 sequências candidatas mais prováveis em cada etapa de decodificação.
