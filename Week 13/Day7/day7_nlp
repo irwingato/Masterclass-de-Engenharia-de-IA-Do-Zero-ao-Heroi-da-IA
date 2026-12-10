@@ -1,0 +1,89 @@
+from datasets import load_dataset
+from transformers import AutoTokenizer
+from transformers import AutoModelForSequenceClassification, Trainer, TrainingArguments
+
+# =============================================================================
+# DAY 7 - PROCESSAMENTO DE LINGUAGEM NATURAL: Análise de Sentimento com BERT
+# Objetivo: ajustar (fine-tuning) o modelo BERT pré-treinado para classificar
+# sentimentos de avaliações da Amazon (positivo/negativo).
+# =============================================================================
+
+# datasets.load_dataset: carrega conjuntos de dados públicos (aqui amazon_polarity).
+from datasets import load_dataset
+# AutoTokenizer: carrega automaticamente o tokenizador compatível com o modelo.
+from transformers import AutoTokenizer
+# AutoModelForSequenceClassification: carrega BERT com camada de classificação no topo.
+# Trainer: API de alto nível que encapsula loop de treino, avaliação, logging e checkpoint.
+# TrainingArguments: hiperparâmetros de treinamento.
+from transformers import AutoModelForSequenceClassification, Trainer, TrainingArguments
+
+# -----------------------------------------------------------------------------
+# Carregamento do dataset e tokenização
+# -----------------------------------------------------------------------------
+dataset = load_dataset("amazon_polarity")
+# amazon_polarity: dataset com avaliações de produtos da Amazon, rotuladas como
+# positiva (1) ou negativa (0).
+
+tokenizer = AutoTokenizer.from_pretrained("bert-base-uncased")
+# bert-base-uncased: versão base do BERT (12 camadas, 768 unidades ocultas, 12 cabeças
+# de atenção, ~110M parâmetros). "uncased" = não diferencia maiúsculas/minúsculas.
+
+def preprocess_data(examples):
+    # Tokenização: converte texto bruto em IDs inteiros que o modelo entende.
+    # truncation=True: corta textos com mais de 512 tokens (limite do BERT).
+    # padding="max_length": completa textos curtos com [PAD] até 512.
+    # max_length=512: comprimento fixo da sequência (matrizes retangulares).
+    return tokenizer(examples["content"], truncation=True, padding="max_length", max_length=512)
+
+tokenized_datasets = dataset.map(preprocess_data, batched=True)
+# dataset.map: aplica a função a todos os exemplos em lotes, gerando input_ids,
+# attention_mask, etc.
+
+# Matemática da atenção (coração do Transformer/BERT):
+# Para cada token, calcula-se consultas (Query Q), chaves (Key K) e valores (Value V):
+# Attention(Q, K, V) = softmax( (Q · Kᵀ) / √d_k ) · V
+# O BERT usa multi-head attention (várias cabeças em paralelo) e é bidirecional
+# (contexto de uma palavra inclui palavras antes e depois dela).
+
+# -----------------------------------------------------------------------------
+# Modelo e argumentos de treinamento
+# -----------------------------------------------------------------------------
+model = AutoModelForSequenceClassification.from_pretrained(
+    "bert-base-uncased", num_labels=2
+)
+# num_labels=2: substitui camada de saída original do BERT por camada densa com 2
+# neurônios (uma para cada classe: negativo/positivo).
+
+training_args = TrainingArguments(
+    output_dir="./results",           # Onde salvar checkpoints e logs.
+    eval_strategy="epoch",            # Avalia no conjunto de teste ao final de cada época.
+    learning_rate=2e-5,               # Learning rate pequeno (0,00002), típico de fine-tuning
+                                      # em Transformers, para não destruir pesos pré-treinados.
+    per_device_train_batch_size=16,   # 16 exemplos por lote no treino.
+    per_device_eval_batch_size=16,    # 16 exemplos por lote na avaliação.
+    num_train_epochs=3,               # 3 passagens completas pelo treino.
+    weight_decay=0.01                 # Regularização L2: adiciona λ·||w||² ao loss,
+                                      # incentivando pesos pequenos e reduzindo overfitting.
+)
+
+# -----------------------------------------------------------------------------
+# Treinamento e avaliação
+# -----------------------------------------------------------------------------
+trainer = Trainer(
+    model=model,
+    args=training_args,
+    train_dataset=tokenized_datasets["train"],
+    eval_dataset=tokenized_datasets["test"],
+    processing_class=tokenizer        # Tokenizador usado para processar dados.
+)
+# Trainer: orquestra todo o loop de treinamento (forward, backward, passo do otimizador,
+# agendamento de learning rate, avaliação periódica, salvamento de checkpoints).
+# Otimizador padrão: AdamW (Adam com weight decay corrigido).
+
+trainer.train()
+# Executa o fine-tuning por 3 épocas.
+
+results = trainer.evaluate()
+# Calcula métricas (perda e acurácia) no conjunto de teste.
+
+print("Evaluate Results:", results)
